@@ -138,6 +138,13 @@ inputs:
       Requires 'yq' and 'skopeo' to be available on the runner.
     required: false
     default: "false"
+  skip_if_packages_unchanged:
+    description: |
+      Skip push when the built image's package list has not changed since the last run.
+      Build always runs. Automatically enables base image digest check for optimization.
+      Requires 'podman', 'yq', and 'skopeo'.
+    required: false
+    default: "false"
 
 runs:
   using: "composite"
@@ -309,9 +316,19 @@ runs:
           ${{ runner.os }}-base-digest-${{ hashFiles(steps.build_vars.outputs.recipe_path) }}-
           ${{ runner.os }}-base-digest-
 
+    - name: Restore package list cache
+      if: ${{ inputs.skip_if_packages_unchanged == 'true' }}
+      uses: actions/cache@cdf6c1fa76f9f475f3d7449005a359c84ca0f306 # v5.0.3
+      with:
+        path: .package-list
+        key: ${{ runner.os }}-package-list-${{ hashFiles(steps.build_vars.outputs.recipe_path) }}-${{ steps.build_vars.outputs.recipe_path }}
+        restore-keys: |
+          ${{ runner.os }}-package-list-${{ hashFiles(steps.build_vars.outputs.recipe_path) }}-
+          ${{ runner.os }}-package-list-
+
     - name: Check base image digest
       id: check_base_digest
-      if: ${{ inputs.skip_if_base_unchanged == 'true' }}
+      if: ${{ inputs.skip_if_base_unchanged == 'true' || inputs.skip_if_packages_unchanged == 'true' }}
       shell: bash
       env:
         RECIPE_PATH: ${{ steps.build_vars.outputs.recipe_path }}
@@ -353,13 +370,95 @@ runs:
 
     # blue-build/cli does the heavy lifting
     - name: Build Image
+      id: build_image
       if: ${{ steps.check_base_digest.outputs.should_skip_build != 'true' }}
       shell: bash
       working-directory: ${{ inputs.working_directory }}
       env:
         COSIGN_PRIVATE_KEY: ${{ inputs.cosign_private_key }}
         GH_TOKEN: ${{ inputs.registry_token }}
-        BB_BUILD_PUSH: ${{ inputs.push }}
+        BB_BUILD_PUSH: "false"
+        BB_PASSWORD: ${{ inputs.registry_token }}
+        BB_USERNAME: ${{ inputs.registry_username }}
+        BB_REGISTRY: ${{ inputs.registry }}
+        BB_REGISTRY_NAMESPACE: ${{ inputs.registry_namespace }}
+        GH_PR_EVENT_NUMBER: ${{ inputs.pr_event_number }}
+        BB_CACHE_LAYERS: ${{ inputs.use_cache }}
+        BB_RETRY_PUSH_COUNT: ${{ inputs.retry_push_count }}
+        BB_SQUASH: ${{ inputs.squash }}
+        BB_BUILD_CHUNKED_OCI: ${{ inputs.build_chunked_oci }}
+        BB_BUILD_CHUNKED_OCI_MAX_LAYERS: ${{ inputs.max_layers }}
+        BB_BUILD_REMOVE_BASE_IMAGE: "true"
+        BB_RECHUNK: ${{ inputs.rechunk }}
+        BB_BUILD_RECHUNK_CLEAR_PLAN: ${{ inputs.rechunk_clear_plan }}
+        RECIPE_PATH: ${{ steps.build_vars.outputs.recipe_path }}
+        RUST_LOG_STYLE: always
+        CLICOLOR_FORCE: "1"
+        BUILD_OPTS: ${{ inputs.build_opts }}
+        REGISTRY: ${{ inputs.registry }}
+        REGISTRY_NAMESPACE: ${{ inputs.registry_namespace }}
+      run: |
+        read -r -a BUILD_OPTS <<< "${BUILD_OPTS}"
+        if [ "${BB_SQUASH}" = "true" ]; then
+          BUILD_OPTS+=("--build-driver" "podman" "--squash")
+        fi
+
+        if [ "${BB_BUILD_CHUNKED_OCI}" = "false" ]; then
+          unset BB_BUILD_CHUNKED_OCI_MAX_LAYERS
+          unset BB_BUILD_REMOVE_BASE_IMAGE
+        fi
+
+        RUN_SUDO=""
+        if [ "${BB_RECHUNK}" = "true" ]; then
+          RUN_SUDO=1
+          BUILD_OPTS+=("--rechunk")
+        fi
+
+        if [ "${BB_RETRY_PUSH_COUNT}" != '0' ]; then
+          BUILD_OPTS+=("--retry-push" "--retry-count" "${BB_RETRY_PUSH_COUNT}")
+        fi
+
+        if [ -n "$RUN_SUDO" ]; then
+          sudo -E bluebuild build -v "${BUILD_OPTS[@]}" "${RECIPE_PATH}"
+        else
+          bluebuild build -v "${BUILD_OPTS[@]}" "${RECIPE_PATH}"
+        fi
+
+        IMAGE_NAME="$(yq e '.["image-name"] // ""' "${RECIPE_PATH}" 2>/dev/null || true)"
+        if [ -n "${IMAGE_NAME}" ]; then
+          echo "image_ref=${REGISTRY}/${REGISTRY_NAMESPACE}/${IMAGE_NAME}:latest" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Check packages (post-build)
+      id: check_packages
+      if: ${{ inputs.skip_if_packages_unchanged == 'true' && steps.build_image.conclusion == 'success' }}
+      shell: bash
+      env:
+        github_action_path: ${{ github.action_path }}
+        IMAGE_REF: ${{ steps.build_image.outputs.image_ref }}
+      run: |
+        if [ -z "${IMAGE_REF}" ]; then
+          echo "Warning: Could not determine built image reference. Proceeding with push." >&2
+          exit 0
+        fi
+        set +e
+        bash "${github_action_path}/check_packages.sh" "${IMAGE_REF}"
+        EXIT_CODE=$?
+        set -e
+        if [ "${EXIT_CODE}" -eq 0 ]; then
+          echo "should_skip_push=true" >> "${GITHUB_OUTPUT}"
+        else
+          echo "should_skip_push=false" >> "${GITHUB_OUTPUT}"
+        fi
+
+    - name: Push Image
+      if: ${{ inputs.push == 'true' && steps.build_image.conclusion == 'success' && steps.check_packages.outputs.should_skip_push != 'true' }}
+      shell: bash
+      working-directory: ${{ inputs.working_directory }}
+      env:
+        COSIGN_PRIVATE_KEY: ${{ inputs.cosign_private_key }}
+        GH_TOKEN: ${{ inputs.registry_token }}
+        BB_BUILD_PUSH: "true"
         BB_PASSWORD: ${{ inputs.registry_token }}
         BB_USERNAME: ${{ inputs.registry_username }}
         BB_REGISTRY: ${{ inputs.registry }}
